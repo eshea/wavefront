@@ -6,6 +6,7 @@ Flask web application entry point.
 import io
 import os
 import math
+import logging
 import base64
 import traceback
 import contextlib
@@ -241,6 +242,23 @@ def _required_image_file():
 @app.route('/')
 def index():
     return render_template('index.html')
+
+
+class _SuppressHealthzAccessLog(logging.Filter):
+    """Keep /healthz out of the request log.
+
+    Panopticon polls this endpoint every ~20-30s. Werkzeug writes its access log
+    to STDERR, so PM2 files it under wavefront-error.log — which meant ~3,268
+    lines a day, every one of them a successful health check, and a genuine
+    error would have been invisible in the noise. Filtering the one endpoint
+    keeps every other request logged.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return '/healthz' not in record.getMessage()
+
+
+logging.getLogger('werkzeug').addFilter(_SuppressHealthzAccessLog())
 
 
 @app.route('/healthz')
