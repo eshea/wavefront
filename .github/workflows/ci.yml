@@ -24,5 +24,8 @@ jobs:
           uv python install 3.13
           echo "PYTHON=$(uv python find 3.13)" >> "$GITHUB_ENV"
 
+      - name: Makefile conformance
+        run: ./ci/conformance-check.sh --archetype "python-web" .
+
       - name: make ci
         run: make ci
