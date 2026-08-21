@@ -1,4 +1,5 @@
 import io
+import logging
 import unittest
 from pathlib import Path
 from xml.etree import ElementTree
@@ -747,6 +748,71 @@ class ETFConfigEndpointTests(unittest.TestCase):
         for name in ('flow_etf', 'flow_etf_radius', 'flow_etf_iters'):
             self.assertIn(name, flow)
         self.assertEqual(flow['flow_etf']['default'], 0.0)
+
+
+class HealthzAccessLogFilterTests(unittest.TestCase):
+    """The filter mutes the health poll's NOISE, not its failures."""
+
+    def setUp(self):
+        self.filt = app_module._SuppressHealthzAccessLog()
+
+    def record(self, request_line, code='200'):
+        # werkzeug's own shape: '"%s" %s %s' % (request, code, size).
+        return logging.LogRecord(
+            'werkzeug', logging.INFO, __file__, 0,
+            '127.0.0.1 - - [now] "%s" %s %s',
+            (request_line, code, '-'), None,
+        )
+
+    def test_successful_health_check_is_dropped(self):
+        rec = self.record(f'GET {app_module.HEALTH_PATH} HTTP/1.1', '200')
+        self.assertFalse(self.filt.filter(rec))
+
+    def test_failing_health_check_is_kept(self):
+        for code in ('500', '404', '503'):
+            with self.subTest(code=code):
+                rec = self.record(f'GET {app_module.HEALTH_PATH} HTTP/1.1', code)
+                self.assertTrue(self.filt.filter(rec))
+
+    def test_other_requests_are_kept(self):
+        rec = self.record('POST /process HTTP/1.1', '200')
+        self.assertTrue(self.filt.filter(rec))
+
+    def test_health_path_in_a_query_string_cannot_suppress_a_request(self):
+        rec = self.record(
+            f'GET /process?next={app_module.HEALTH_PATH} HTTP/1.1', '200')
+        self.assertTrue(self.filt.filter(rec))
+
+    def test_health_path_as_a_prefix_of_another_route_is_kept(self):
+        rec = self.record(f'GET {app_module.HEALTH_PATH}-detail HTTP/1.1', '200')
+        self.assertTrue(self.filt.filter(rec))
+
+    def test_query_string_on_the_health_path_is_still_dropped(self):
+        rec = self.record(f'GET {app_module.HEALTH_PATH}?src=pm2 HTTP/1.1', '200')
+        self.assertFalse(self.filt.filter(rec))
+
+    def test_non_access_records_pass_through_untouched(self):
+        for msg, args in (('plain startup banner', ()),
+                          ('%s failed', ('thing',)),
+                          (f'error near {app_module.HEALTH_PATH}', ())):
+            with self.subTest(msg=msg):
+                rec = logging.LogRecord(
+                    'werkzeug', logging.ERROR, __file__, 0, msg, args, None)
+                self.assertTrue(self.filt.filter(rec))
+
+    def test_importing_app_does_not_touch_the_global_werkzeug_logger(self):
+        # _configure_logging() is called from __main__ only; importing app.py
+        # (this suite, a WSGI entry point) must leave the shared logger alone.
+        log = logging.getLogger('werkzeug')
+        self.assertFalse(
+            any(isinstance(f, app_module._SuppressHealthzAccessLog)
+                for f in log.filters))
+
+    def test_health_route_is_registered_at_the_shared_constant(self):
+        rules = {r.rule for r in app.url_map.iter_rules()}
+        self.assertIn(app_module.HEALTH_PATH, rules)
+        self.assertEqual(
+            app.test_client().get(app_module.HEALTH_PATH).get_json(), {'ok': True})
 
 
 if __name__ == '__main__':

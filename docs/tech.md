@@ -167,4 +167,13 @@ documented future hook only). See `loop/README.md` for budgets, stop controls, a
   render may attempt — a `detail_px` × wide-`canvas_aspect` combo over the budget
   returns 400 rather than OOMing. Raise it on a bigger box. The PNG download is a
   raster preview capped to ~4000px longest side (the SVG stays full-resolution vector).
+- Request log: the dev server's access log goes to STDOUT (PM2's out file), so the
+  error file stays for actual errors — werkzeug's own default is STDERR, which put
+  the whole access log in `wavefront-error.log`. SUCCESSFUL polls of `/healthz`
+  (`HEALTH_PATH` in `app.py`) are dropped from it: Panopticon polls every ~20-30s,
+  one line per poll, and that volume buries anything real. A health check that
+  FAILS is still logged, as is every other request. `LOG_HEALTHZ=1` keeps the
+  successful ones when a flapping or unexpected poller is what you need to watch.
+  This is dev-server only (`_configure_logging()`, called from `__main__`); behind
+  gunicorn the access log comes from `gunicorn.access` and is configured there.
 - Tests: `python -m unittest tests.test_app`; loop tests via `./loop/harness.sh`.

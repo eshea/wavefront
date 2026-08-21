@@ -5,6 +5,7 @@ Flask web application entry point.
 
 import io
 import os
+import sys
 import math
 import logging
 import base64
@@ -120,6 +121,11 @@ app.config['MAX_CONTENT_LENGTH'] = 32 * 1024 * 1024  # 32MB max upload
 # clean 400 instead of letting a big DETAIL × wide-canvas combination OOM the
 # host. Default sized for a modest homelab box (~4000² square); override via env.
 MAX_GRID_PX = int(os.environ.get('MAX_GRID_PX', 16_000_000))
+
+# The health endpoint's path, in one place: the route below, the access-log
+# filter, and `make health` (Makefile HEALTH_PATH) all have to agree, and a
+# silently stale copy in the filter would quietly re-flood the log.
+HEALTH_PATH = '/healthz'
 
 
 class RequestValidationError(ValueError):
@@ -245,23 +251,58 @@ def index():
 
 
 class _SuppressHealthzAccessLog(logging.Filter):
-    """Keep /healthz out of the request log.
+    """Drop the SUCCESSFUL health-check line from the access log.
 
-    Panopticon polls this endpoint every ~20-30s. Werkzeug writes its access log
-    to STDERR, so PM2 files it under wavefront-error.log — which meant ~3,268
-    lines a day, every one of them a successful health check, and a genuine
-    error would have been invisible in the noise. Filtering the one endpoint
-    keeps every other request logged.
+    Panopticon polls HEALTH_PATH every ~20-30s — one access line per poll, all
+    day, every one of them a successful health check, which is enough noise that
+    a genuine error in the same file goes unnoticed.
+
+    Only 2xx polls are dropped. A health check that FAILS is precisely what the
+    log exists to show, so those survive, as does every other request. The match
+    is on the request line's parsed path, not a substring of the formatted
+    message: `GET /process?next=/healthz` must not be able to erase itself.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        return '/healthz' not in record.getMessage()
+        # werkzeug's access record is log("info", '"%s" %s %s', request, code,
+        # size) where request is 'GET /healthz HTTP/1.1'. Anything else on this
+        # logger (a real error, a startup banner) has a different shape — keep it.
+        args = record.args
+        if not isinstance(args, tuple) or len(args) != 3:
+            return True
+        parts = str(args[0]).split(' ')
+        if len(parts) < 2:
+            return True
+        path = parts[1].split('?', 1)[0]
+        return not (path == HEALTH_PATH and str(args[1]).startswith('2'))
 
 
-logging.getLogger('werkzeug').addFilter(_SuppressHealthzAccessLog())
+def _configure_logging() -> None:
+    """Point the dev server's access log at STDOUT and mute the health poll.
+
+    Werkzeug logs every request through `logger.info`, but its default handler
+    writes to STDERR, so PM2 filed the entire access log under
+    wavefront-error.log and "check the error log" stopped being useful advice.
+    Sending access lines to STDOUT puts them in the out file and leaves the
+    error file for actual errors; the filter then drops the health poll on top
+    of that. `LOG_HEALTHZ=1` keeps the health lines when a flapping or
+    unexpected poller is what you need to watch.
+
+    Called from __main__ only — this mutates a process-global logger, so merely
+    importing app.py (the test suite, a WSGI entry point) must not do it. Under
+    gunicorn the access log comes from `gunicorn.access` instead and none of
+    this applies; configure it there.
+    """
+    log = logging.getLogger('werkzeug')
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter('%(message)s'))
+    log.addHandler(handler)      # pre-empts werkzeug's lazy STDERR handler
+    log.propagate = False
+    if os.environ.get('LOG_HEALTHZ', '').lower() not in {'1', 'true', 'yes', 'on'}:
+        log.addFilter(_SuppressHealthzAccessLog())
 
 
-@app.route('/healthz')
+@app.route(HEALTH_PATH)
 def healthz():
     return jsonify({'ok': True})
 
@@ -597,6 +638,7 @@ if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5055))
     host = os.environ.get('HOST', '127.0.0.1')
     debug = os.environ.get('FLASK_DEBUG', '').lower() in {'1', 'true', 'yes', 'on'}
+    _configure_logging()
     print('\n  WAVEFRONT — Topographic Contour Engine')
     print(f'  http://{host}:{port}\n')
     # threaded=True so a slow large-print render doesn't serialize every other
