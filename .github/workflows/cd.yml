@@ -44,12 +44,7 @@ jobs:
 
       - name: make deploy
         run: |
-          lock=/tmp/straylight-machine.lock
-          if command -v flock >/dev/null 2>&1; then
-            exec flock -w 1800 "$lock" make deploy
-          else
-            echo "::warning::flock missing - deploying without the host lock"; exec make deploy
-          fi
+          exec ./ci/with-host-lock.sh 1800 /tmp/straylight-machine.lock make deploy
 
       - name: make health
         run: make health
