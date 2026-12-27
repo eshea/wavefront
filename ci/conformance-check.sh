@@ -179,18 +179,23 @@ if [ $has_apple -eq 1 ]; then
   else
     warn "no 'archive' target — add one for unsigned artifacts on main (optional but recommended for apple)"
   fi
-  # Optional signed-release lane (TestFlight). Present ONLY on repos enrolled in the
-  # Apple Developer Program — warn-not-fail so an unenrolled apple repo stays conformant.
-  # Deliberately NOT in REQUIRED.
-  for t in release-ios archive-signed export-ipa upload-testflight; do
-    if ! target_exists "$t"; then
-      warn "optional signed-release target '$t' is missing — the signed lane is incomplete"
-    elif is_stub "$t"; then
-      fail "optional signed-release target '$t' is declared but stubbed — remove the incomplete lane or implement it"
-    else
-      ok "$t defined (optional signed TestFlight lane)"
-    fi
+  # Signing is optional. If any part is declared, require the whole lane.
+  signed=(release-ios archive-signed export-ipa upload-testflight)
+  has_signed=0
+  for t in "${signed[@]}"; do
+    if target_exists "$t"; then has_signed=1; fi
   done
+  if [ "$has_signed" -eq 1 ]; then
+    for t in "${signed[@]}"; do
+      if ! target_exists "$t"; then
+        fail "optional signed-release target '$t' is missing — the signed lane is incomplete"
+      elif is_stub "$t"; then
+        fail "optional signed-release target '$t' is declared but stubbed — remove the incomplete lane or implement it"
+      else
+        ok "$t defined (optional signed TestFlight lane)"
+      fi
+    done
+  fi
 fi
 echo
 

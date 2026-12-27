@@ -71,7 +71,7 @@ run_deploy() {
   case "$home" in /*) ;; *) echo "HOMELAB_DIR must be absolute" >&2; return 2 ;; esac
   releases="$home/releases/$app"
   verified="$home/verified-releases/$app/$SHA"
-  export DEPLOY_SHA="$SHA"
+  export DEPLOY_SHA="$SHA" DEPLOY_APP="$app"
   if [ "$mode" = ci ]; then
     "$SCRIPT_DIR/release-gate.sh"
   fi
@@ -84,6 +84,7 @@ run_deploy() {
     [ "$(dirname "$release")" = "$releases" ] && [[ "${release##*/}" == "$SHA".* ]] &&
       [ -d "$release/.git" ] && [ ! -L "$release" ] ||
       { echo "::error::Invalid saved release" >&2; return 1; }
+    python3 -ISB "$SCRIPT_DIR/release_seal.py" check "$app" "$SHA" "$release" "$home"
     target=activate
   else
     mkdir -p "$releases"
@@ -106,10 +107,17 @@ run_deploy() {
   require_clean_checkout || return 1
 
   "$SCRIPT_DIR/release-state.sh" attempt "$app" "$SHA"
-  export ARMITAGE_DEFER_SAVE=1
+  export ARMITAGE_DEFER_SAVE=1 PYTHONDONTWRITEBYTECODE=1
   make -f Makefile "$target"
   make -f Makefile health
-  pm2 save
+  if [ "$mode" = rollback ]; then
+    python3 -ISB "$SCRIPT_DIR/release_seal.py" check "$app" "$SHA" "$release" "$home"
+  else
+    require_clean_checkout || return 1
+    python3 -ISB "$SCRIPT_DIR/release_seal.py" seal "$app" "$SHA" "$release" "$home"
+  fi
+  python3 -ISB ci/activate-pm2.py --save
+  make -f Makefile health
   "$SCRIPT_DIR/release-state.sh" verified "$app" "$SHA" "$release"
   echo "[deploy] verified $app @ $SHA"
 }

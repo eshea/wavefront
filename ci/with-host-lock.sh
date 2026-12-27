@@ -29,15 +29,26 @@ _armitage_with_host_lock() {
   esac
   lock_dir="${lock_file}.d"
   deadline=$((SECONDS + 10#$wait_seconds))
-  while ! mkdir "$lock_dir" 2>/dev/null; do
+  # Older Freeside jobs publish a separate metadata guard. Never pass a
+  # leftover guard even when an interrupted launch left no final directory.
+  while [ -e "$lock_file.guard" ] || [ -L "$lock_file.guard" ] ||
+        ! mkdir -m 700 "$lock_dir" 2>/dev/null; do
     if [ "$SECONDS" -ge "$deadline" ]; then
       # The path can be replaced by another caller at any time. Reading a dead
       # PID does not establish ownership of the directory we would delete.
       holder=""
-      { IFS= read -r holder < "$lock_dir/owner"; } 2>/dev/null ||
-        { IFS= read -r holder < "$lock_dir/pid"; } 2>/dev/null || true
+      if [ ! -L "$lock_dir" ]; then
+        local record
+        for record in "$lock_dir/owner" "$lock_dir/pid"; do
+          if [ -f "$record" ] && [ ! -L "$record" ]; then
+            { IFS= read -r holder < "$record"; } 2>/dev/null || true
+            [[ "$holder" =~ ^[0-9]+$ ]] && break
+            holder=""
+          fi
+        done
+      fi
       echo "ERROR: timed out waiting for $lock_file${holder:+ (recorded PID $holder)}" >&2
-      echo "If the lock is stale, drain all callers before inspecting and clearing $lock_dir." >&2
+      echo "If the lock is stale, drain all callers before inspecting and clearing $lock_dir or $lock_file.guard." >&2
       exit 1
     fi
     sleep 1
@@ -97,7 +108,7 @@ _armitage_with_host_lock() {
     trap - EXIT
     trap '' INT TERM
     while group_alive "$group" && [ "$SECONDS" -lt "$settle" ]; do sleep 0.05; done
-    if group_alive "$group" ||
+    if group_alive "$group" || [ -L "$dir" ] || [ ! -f "$dir/owner" ] || [ -L "$dir/owner" ] ||
        ! IFS= read -r recorded < "$dir/owner" || [ "$recorded" != "$owner" ] ||
        ! rm -f "$dir/owner" "$dir/pgid" || ! rmdir "$dir"; then
       echo "ERROR: could not safely release $dir. Inspect ownership and remaining processes." >&2

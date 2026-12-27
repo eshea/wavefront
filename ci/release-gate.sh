@@ -6,34 +6,68 @@
 set -euo pipefail
 fail() { echo "::error::Release blocked: $*" >&2; exit 1; }
 
-[ "${GITHUB_REF:-}" = refs/heads/main ] || fail "select the main branch"
-[[ "${GITHUB_REPOSITORY:-}" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || fail "invalid repository"
-[[ "${DEPLOY_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "full qualified SHA required"
-[ "$(git rev-parse HEAD)" = "$DEPLOY_SHA" ] || fail "checkout differs from qualified SHA"
-[ -n "${GH_TOKEN:-}" ] || fail "read credential unavailable"
-refs=(refs/heads/main)
-if [ -n "${RELEASE_TAG:-}" ]; then
-  [[ "$RELEASE_TAG" =~ ^v[0-9]+(\.[0-9]+){1,3}(-[a-zA-Z0-9.-]+)?$ ]] || fail "invalid version tag"
-  refs+=("refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")
-fi
-if [ "${GITHUB_EVENT_NAME:-}" = workflow_run ]; then
-  python3 -ISB "$(dirname "$0")/verify-ci.py"
-fi
-# No persisted credentials, token in argv, floating fetch or redirected auth.
-unset GIT_TRACE_CURL GIT_CURL_VERBOSE GIT_TRACE GIT_TRACE_PACKET
-auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')"
+gate_mode=""
+case "${1:-}" in
+  --manual|--apple) gate_mode="$1"; shift ;;
+esac
+# Keep app secrets out of the GitHub evidence and ref lookup subprocesses.
+# Only the requested command receives the original runtime environment.
+(
+  # Allowlist process inputs. Application settings can contain credentials
+  # without "token", "secret" or "key" anywhere in their names.
+  for key in $(compgen -e); do
+    case "$key" in
+      PATH|HOME|TMPDIR|LANG|LC_ALL|LC_CTYPE|RUNNER_TEMP|GIT_ALLOW_PROTOCOL|DEPLOY_SHA|REQUIRED_CI_JOBS|\
+      GITHUB_REPOSITORY|GITHUB_EVENT_NAME|GITHUB_EVENT_PATH) ;;
+      *) export -n "${key?}" ;;
+    esac
+  done
+  [ "${GITHUB_REF:-}" = refs/heads/main ] || fail "select the main branch"
+  [[ "${GITHUB_REPOSITORY:-}" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || fail "invalid repository"
+  [[ "${DEPLOY_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "full qualified SHA required"
+  [ "$(git rev-parse HEAD)" = "$DEPLOY_SHA" ] || fail "checkout differs from qualified SHA"
+  [ -n "${GH_TOKEN:-}" ] || fail "read credential unavailable"
+  refs=(refs/heads/main)
+  if [ -n "${RELEASE_TAG:-}" ]; then
+    [[ "$RELEASE_TAG" =~ ^v[0-9]+(\.[0-9]+){1,3}(-[a-zA-Z0-9.-]+)?$ ]] || fail "invalid version tag"
+    refs+=("refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")
+  fi
+  if [ "$gate_mode" = --apple ]; then
+    [ -n "${RELEASE_TAG:-}" ] || fail "version tag required for signing"
+    GH_TOKEN="$GH_TOKEN" python3 -ISB "$(dirname "$0")/verify-ci.py" --apple
+  elif [ "$gate_mode" = --manual ] || [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; then
+    [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] && [ "${GITHUB_RUN_ATTEMPT:-}" = 1 ] &&
+      [ "${GITHUB_SHA:-}" = "$DEPLOY_SHA" ] &&
+      [ "${GITHUB_ACTOR:-}" = "${GITHUB_REPOSITORY%/*}" ] &&
+      [ "${GITHUB_TRIGGERING_ACTOR:-}" = "${GITHUB_REPOSITORY%/*}" ] ||
+      fail "fresh owner dispatch on the exact commit required"
+    GH_TOKEN="$GH_TOKEN" python3 -ISB "$(dirname "$0")/verify-ci.py" --manual
+  elif [ "${GITHUB_EVENT_NAME:-}" = workflow_run ]; then
+    GH_TOKEN="$GH_TOKEN" python3 -ISB "$(dirname "$0")/verify-ci.py"
+  else
+    fail "missing or unsupported release trigger"
+  fi
+  # No persisted credentials, token in argv, floating fetch or redirected auth.
+  unset GIT_TRACE_CURL GIT_CURL_VERBOSE GIT_TRACE GIT_TRACE_PACKET
+  auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')"
+  unset GH_TOKEN
+  # Ignore URL rewrites, credential helpers and inherited git configuration.
+  cd /
+  unset GIT_DIR GIT_WORK_TREE GIT_CONFIG_PARAMETERS GIT_CONFIG GIT_ASKPASS
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  remote="$(GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+    GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \
+    GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" GIT_TERMINAL_PROMPT=0 \
+    git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" "${refs[@]}")" ||
+    fail "could not verify current refs"
+  unset auth
+  ref_sha() { awk -v ref="$1" '$2 == ref {print $1}' <<< "$remote"; }
+  [ "$(ref_sha refs/heads/main)" = "$DEPLOY_SHA" ] || fail "main has moved. Run CI on the new tip"
+  if [ -n "${RELEASE_TAG:-}" ]; then
+    tag="$(ref_sha "refs/tags/$RELEASE_TAG")"
+    peeled="$(ref_sha "refs/tags/$RELEASE_TAG^{}")"
+    [ -n "$tag" ] && [ "${peeled:-$tag}" = "$DEPLOY_SHA" ] || fail "tag does not identify the approved commit"
+  fi
+)
 unset GH_TOKEN
-remote="$(GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-  GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \
-  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" GIT_TERMINAL_PROMPT=0 \
-  git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" "${refs[@]}")" ||
-  fail "could not verify current refs"
-unset auth
-ref_sha() { awk -v ref="$1" '$2 == ref {print $1}' <<< "$remote"; }
-[ "$(ref_sha refs/heads/main)" = "$DEPLOY_SHA" ] || fail "main has moved. Run CI on the new tip"
-if [ -n "${RELEASE_TAG:-}" ]; then
-  tag="$(ref_sha "refs/tags/$RELEASE_TAG")"
-  peeled="$(ref_sha "refs/tags/$RELEASE_TAG^{}")"
-  [ -n "$tag" ] && [ "${peeled:-$tag}" = "$DEPLOY_SHA" ] || fail "tag does not identify the approved commit"
-fi
 if [ "$#" -gt 0 ]; then exec "$@"; fi

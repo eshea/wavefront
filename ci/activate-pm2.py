@@ -1,72 +1,162 @@
 #!/usr/bin/env python3
-"""Start or verify an exact set of PM2 processes in a prepared release.
+"""Switch or verify the exact processes declared by this staged release.
 
-Use from the release root inside the host lock. Do not persist PM2 until
-HTTP readiness, application-specific smoke and a second --verify all pass.
+Use under the host lock. Run --save only after health and app-specific
+probes. It checks the live set on both sides of the persisted PM2 dump.
 """
 import argparse
 import json
 import os
 import re
+import runpy
+import shlex
+import stat
 import subprocess
 import sys
 from pathlib import Path
 
 
-def pm2(*args):
+def require(ok):
+    if not ok:
+        raise ValueError
+
+
+def pm2(*args, overrides=None):
     # Neither diagnostics nor jlist (which contains credentials) belong in CI logs.
     return subprocess.run(
         ["pm2", *args], timeout=90, check=True, capture_output=True,
-        # A cold pm2 jlist otherwise writes its installation banner ahead
-        # of the JSON and tries to contact the version reporting service.
-        env=dict(os.environ, RUNNER_TRACKING_ID="", PM2_PROGRAMMATIC="true",
-                 PM2_DISCRETE_MODE="true", PM2_NO_INTERACTION="true", PM2_DISABLE_VERSION_CHECK="1"),
+        env={**os.environ, "RUNNER_TRACKING_ID": "", "PM2_PROGRAMMATIC": "true",
+             "PM2_DISCRETE_MODE": "true", "PM2_NO_INTERACTION": "true",
+             "PM2_DISABLE_VERSION_CHECK": "1", **(overrides or {})},
     ).stdout
 
 
-def managed(names):
-    rows = json.loads(pm2("jlist"))
-    if not isinstance(rows, list):
-        raise TypeError
+def configuration(sha):
+    # PM2 already evaluates this same checked CJS file. Extract only the
+    # executable contract. Never export the application's environment.
+    query = """
+const {apps} = require("./ecosystem.config.cjs");
+process.stdout.write(JSON.stringify(apps.map(({name, cwd, script, args, interpreter, env}) =>
+  ({name, cwd, script, args, interpreter, sha: env.ARMITAGE_RELEASE_SHA}))));
+"""
+    result = subprocess.run(["node", "-e", query], capture_output=True, check=True, timeout=15)
+    specs = {}
+    for app in json.loads(result.stdout):
+        name = app["name"]
+        require(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]*", name)
+                and name not in specs and app["sha"] == sha)
+        cwd = Path(app["cwd"]).resolve(strict=True)
+        cwd.relative_to(Path.cwd())
+        script = Path(os.path.abspath(cwd / app["script"]))
+        script.relative_to(cwd)
+        require(script.is_file())
+        args = app.get("args") or []
+        if isinstance(args, str):
+            args = shlex.split(args)
+        require(isinstance(args, list) and all(isinstance(item, str) for item in args))
+        specs[name] = (cwd, script, args, app.get("interpreter"))
+    require(specs)
+    return specs
+
+
+def managed(specs, *, dump=None):
+    if dump:
+        file = dump
+        info = file.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and 0 < info.st_size <= 16 * 1024 * 1024)
+        rows = json.loads(file.read_bytes())
+    else:
+        rows = json.loads(pm2("jlist"))
+    require(isinstance(rows, list))
     selected = {}
     for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
-            raise TypeError
+        require(isinstance(row, dict) and isinstance(row.get("name"), str))
         name = row["name"]
-        if name in names:
-            if name in selected:
-                raise ValueError
+        if name in specs:
+            require(name not in selected)
             selected[name] = row
     return selected
 
 
+def check(specs, sha, *, dump=None):
+    current = managed(specs, dump=dump)
+    require(current.keys() == specs.keys())
+    for name, (cwd, script, args, interpreter) in specs.items():
+        row = current[name]
+        if not dump:
+            require(type(row.get("pid")) is int and row["pid"] > 1)
+        env = row if dump else row["pm2_env"]
+        require(env["status"] == "online" and env["ARMITAGE_RELEASE_SHA"] == sha
+                and env["pm_cwd"] == str(cwd) and env["pm_exec_path"] == str(script)
+                and (env.get("args") or []) == args)
+        if interpreter:
+            require(env["exec_interpreter"] == interpreter or (
+                interpreter != "none" and os.path.isabs(env["exec_interpreter"])
+                and Path(env["exec_interpreter"]) == cwd / interpreter))
+
+
+def owned_directory(prior, cwd, env):
+    # A common script suffix (e.g. .venv/bin/python) is not proof of
+    # ownership. Permit the exact current tree, a release with a matching
+    # process SHA, or the registered app-specific pre-migration checkout.
+    require(prior.is_absolute() and prior.resolve(strict=True) == prior and prior.is_dir())
+    if prior == cwd:
+        return
+    app = os.environ.get("DEPLOY_APP", "")
+    require(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", app))
+    subdir = cwd.relative_to(Path.cwd())
+    legacy = Path.home() / "actions-runners" / ("deploy-" + app) / "_work" / app / app
+    if prior == legacy / subdir:
+        return
+    home = Path(os.environ.get("HOMELAB_DIR") or Path.home() / ".homelab")
+    parent = (home / "releases" / app).resolve(strict=True)
+    relative = prior.relative_to(parent)
+    require(relative.parts)
+    release = relative.parts[0]
+    sha = env.get("ARMITAGE_RELEASE_SHA")
+    require(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha)
+            and re.fullmatch(sha + r"\.[A-Za-z0-9]+", release)
+            and prior == parent / release / subdir)
+
+
+def replace(specs):
+    existing = managed(specs)
+    # Detect a name collision before stopping any process, even the first.
+    for name, row in existing.items():
+        env = row["pm2_env"]
+        cwd, script, *_ = specs[name]
+        prior = Path(env["pm_cwd"])
+        owned_directory(prior, cwd, env)
+        require(Path(env["pm_exec_path"]) == prior / script.relative_to(cwd))
+    for name in existing:
+        pm2("delete", name)
+    require(not managed(specs))
+    pm2("start", "ecosystem.config.cjs", "--only", ",".join(specs), "--update-env")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verify", action="store_true")
-    parser.add_argument("names", nargs="+")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--verify", action="store_true")
+    action.add_argument("--save", action="store_true")
+    parser.add_argument("names", nargs="*")
     args = parser.parse_args()
     sha = os.environ.get("DEPLOY_SHA", "")
-    names = args.names
-    if (not re.fullmatch(r"[a-f0-9]{40}", sha) or len(set(names)) != len(names)
-            or not all(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]*", name) for name in names)
-            or not Path("ecosystem.config.cjs").is_file()):
-        parser.error("expected a qualified revision, process names and a release configuration")
-    if not args.verify:
-        for name in managed(names):
-            pm2("delete", name)
-        if managed(names):
-            raise ValueError
-        pm2("start", "ecosystem.config.cjs", "--only", ",".join(names), "--update-env")
-    current = managed(names)
-    for name in names:
-        env = current[name]["pm2_env"]
-        if env["status"] != "online" or env["ARMITAGE_RELEASE_SHA"] != sha:
-            raise ValueError
-        # Some services run below the release root, e.g. backend/ or apps/web/.
-        cwd = Path(env["pm_cwd"])
-        if not cwd.is_absolute() or not cwd.is_dir():
-            raise ValueError
-        cwd.resolve().relative_to(Path.cwd())
+    require(re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha))
+    specs = configuration(sha)
+    if args.names or not args.save:
+        require(len(args.names) == len(specs) and set(args.names) == specs.keys())
+    if not (args.verify or args.save):
+        replace(specs)
+    check(specs, sha)
+    if args.save:
+        stage = runpy.run_path(str(Path(__file__).with_name("pm2_manifest.py")))["stage"]
+        with stage(specs, lambda env: pm2("save", overrides=env)) as path:
+            check(specs, sha, dump=path)
+            if os.environ.get("ARMITAGE_DEFER_SAVE") == "1":
+                subprocess.run(["make", "-f", "Makefile", "health"], timeout=240, check=True)
+            check(specs, sha)
 
 
 if __name__ == "__main__":

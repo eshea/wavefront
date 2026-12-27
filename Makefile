@@ -84,7 +84,7 @@ activate: ## PM2 cutover and checks for a prepared release. No migrations.
 	python3 -ISB ci/activate-pm2.py wavefront
 	$(MAKE) health
 	python3 -ISB ci/activate-pm2.py --verify wavefront
-	if [ "$(ARMITAGE_DEFER_SAVE)" != 1 ]; then pm2 save; fi
+	if [ "$(ARMITAGE_DEFER_SAVE)" != 1 ]; then python3 -ISB ci/activate-pm2.py --save wavefront; fi
 
 migrate:
 	@echo "no migrations"
