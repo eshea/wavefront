@@ -92,10 +92,24 @@ run_deploy() {
     git_format="$(git rev-parse --show-object-format)"
     git init --quiet --template= --object-format="$git_format" "$release"
     source="$root"
-    if ! git cat-file -e "$SHA^{commit}" 2>/dev/null; then
+    if ! GIT_NO_LAZY_FETCH=1 git cat-file -e "$SHA^{commit}" 2>/dev/null; then
+      # CI must use the exact local object it just qualified. An operator
+      # checkout can also be shallow. Never send a private revision to a
+      # different repository, a redirect, or an arbitrary origin helper.
+      [ "$mode" != ci ] || { echo "::error::Qualified commit missing locally" >&2; return 1; }
       source="$(git remote get-url origin)"
+      case "$source" in
+        /*) [ -d "$source" ] || { echo "::error::Missing local release origin" >&2; return 1; } ;;
+        *)
+          case "$(printf '%s' "${source%.git}" | tr '[:upper:]' '[:lower:]')" in
+            "https://github.com/eshea/$app"|"git@github.com:eshea/$app"|"ssh://git@github.com/eshea/$app") ;;
+            *) echo "::error::Unapproved release origin" >&2; return 1 ;;
+          esac
+          ;;
+      esac
     fi
-    git -C "$release" fetch --quiet --no-tags --depth=1 "$source" "$SHA"
+    git -C "$release" -c http.followRedirects=false -c core.hooksPath=/dev/null \
+      fetch --quiet --no-tags --depth=1 -- "$source" "$SHA"
     git -C "$release" -c core.hooksPath=/dev/null checkout --quiet --detach "$SHA"
   fi
   cd "$release"
