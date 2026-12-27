@@ -7,6 +7,7 @@ leaving the context. Preserve other roles in each file. Seed a missing or empty 
 from the primary, never from the live process list.
 """
 import json
+import math
 import os
 import re
 import stat
@@ -33,15 +34,37 @@ def read(path, *, optional=False):
         raise
     require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
             and not info.st_mode & 0o022 and 0 < info.st_size <= LIMIT)
-    data = path.read_bytes()
-    require(len(data) == info.st_size)
-    return data
+    # Bind the bytes to the file we checked. A replacement must not
+    # make this read follow a link, wait on a pipe or allocate unbounded data.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        require(os.path.samestat(info, os.fstat(fd)))
+        data = stream.read(info.st_size + 1)
+        require(len(data) == info.st_size and os.fstat(fd).st_ctime_ns == info.st_ctime_ns)
+        require(os.path.samestat(info, path.lstat()))
+        return data
+
+
+def distinct_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs))
+    return fields
+
+
+def finite_number(value):
+    number = float(value)
+    require(math.isfinite(number))
+    return number
 
 
 def parse(data):
-    rows = json.loads(data)
-    require(isinstance(rows, list) and all(isinstance(row, dict) and isinstance(row.get("name"), str)
-                                          and row["name"] for row in rows))
+    # A duplicate name or environment key could silently change ownership
+    # when an unrelated process is read, filtered and serialized again.
+    rows = json.loads(data.decode("utf-8"), object_pairs_hook=distinct_fields,
+                      parse_float=finite_number, parse_constant=finite_number)
+    require(isinstance(rows, list))
+    for row in rows:
+        require(isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"])
     return rows
 
 
@@ -119,7 +142,8 @@ def stage(names, save):
         recovery = merge(fallback_source, candidate, owned)
         yield path
         require(read(path) == candidate)
-        require(read(primary, optional=True) == original and read(backup, optional=True) == fallback)
+        require(read(primary, optional=True) == original
+                and read(backup, optional=True) == fallback)
         # PM2 can fall back to .bak after an unreadable primary. Never let
         # that restore a removed worker, revoked grant or older credential.
         try:
