@@ -10,46 +10,61 @@ concurrency:
   group: straylight-machine
   cancel-in-progress: false
 
+permissions:
+  actions: read
+  contents: read
+
+env:
+  DO_NOT_TRACK: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
 jobs:
   deploy:
     if: >-
+      vars.DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_run' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'main' &&
-      vars.DEPLOY_ENABLED == 'true'
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
     runs-on: [self-hosted, macOS, straylight, deploy]
     environment: home-prod
-    timeout-minutes: 30
+    timeout-minutes: 55
     env:
       DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
+      REQUIRED_CI_JOBS: '{"ci":["Makefile conformance","make ci"]}'
       APP_PORT: ${{ vars.APP_PORT }}
+    defaults:
+      run:
+        working-directory: .armitage-candidate
     steps:
       - name: Checkout exact CI'd SHA
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          path: .armitage-candidate
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Verify checkout matches the SHA that passed CI
-        run: |
-          test "$(git rev-parse HEAD)" = "$DEPLOY_SHA" \
-            || { echo "::error::HEAD != CI'd SHA ($DEPLOY_SHA)"; exit 1; }
-          echo "Deploying exact SHA $DEPLOY_SHA"
+      - name: Confirm the CI commit is still main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./ci/release-gate.sh
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: "0.14.0"
+          checksum: 9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1
+          enable-cache: false
       - name: Provision Python
         run: |
-          uv python install 3.13
-          echo "PYTHON=$(uv python find 3.13)" >> "$GITHUB_ENV"
+          uv python install 3.13.14
+          echo "PYTHON=$(uv python find 3.13.14)" >> "$GITHUB_ENV"
 
-      - name: make deploy
-        run: |
-          lock=/tmp/straylight-machine.lock
-          if command -v flock >/dev/null 2>&1; then
-            exec flock -w 1800 "$lock" make deploy
-          else
-            echo "::warning::flock missing - deploying without the host lock"; exec make deploy
-          fi
-
-      - name: make health
-        run: make health
+      - name: Recheck main under the host lock and verify a fresh release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: exec ./ci/deploy-sha.sh --ci "$DEPLOY_SHA"

@@ -85,3 +85,26 @@ Export SVG is sized to original image dimensions in pixels (1px = 1 unit). For p
 - scikit-image — fast-marching cost accumulation (`skimage.graph.MCP`) + Marching Squares contour extraction
 - Pillow — image loading and preprocessing
 - svgwrite — SVG generation
+
+## Verifying a release
+
+Use CPython 3.13 and run `make conformance` and `make ci`. The install step
+checks the hashes in `requirements-ci.lock`. Refresh it alongside dependency
+changes and check wheels for both Linux x86-64 and macOS arm64.
+
+CD is opt-in. Only a complete successful owner CI run on the current main
+commit may proceed. The runner checks main again under the shared host lock,
+prepares a fresh directory and checks both PM2 and the HTTP service before
+saving. Set `WAVEFRONT_HOST=127.0.0.1` for a loopback-only listener.
+
+After a failure, inspect PM2 and the live `/healthz` headers. An attempted
+revision can differ from both the last verified revision and the running
+process. The file `~/.homelab/last-good-sha/wavefront` records the last
+successful check. For operator recovery after a compatibility review, set
+`sha` to a verified full revision and run the following from a clean checkout
+on the deployment host. It uses the saved directory without rebuilding.
+
+```sh
+DEPLOY_APP=wavefront SCHEMA_COMPATIBLE_SHA="$sha" ./ci/deploy-sha.sh --rollback "$sha"
+DEPLOY_SHA="$sha" make health
+```

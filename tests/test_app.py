@@ -811,6 +811,11 @@ class HealthzAccessLogFilterTests(unittest.TestCase):
     def test_health_route_is_registered_at_the_shared_constant(self):
         rules = {r.rule for r in app.url_map.iter_rules()}
         self.assertIn(app_module.HEALTH_PATH, rules)
+        from unittest.mock import patch
+        with patch.dict(app_module.os.environ, {"ARMITAGE_RELEASE_SHA": "a" * 40}):
+            response = app.test_client().get(app_module.HEALTH_PATH)
+            self.assertEqual(response.headers["X-Armitage-Service"], "wavefront")
+            self.assertEqual(response.headers["X-Armitage-Revision"], "a" * 40)
         self.assertEqual(
             app.test_client().get(app_module.HEALTH_PATH).get_json(), {'ok': True})
 

@@ -9,20 +9,36 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
+env:
+  DO_NOT_TRACK: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
 jobs:
   ci:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, wintermute, ci]
-    environment: dev
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Makefile conformance
+        run: make conformance
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: "0.14.0"
+          checksum: 5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
+          enable-cache: false
       - name: Provision Python
         run: |
-          uv python install 3.13
-          echo "PYTHON=$(uv python find 3.13)" >> "$GITHUB_ENV"
+          uv python install 3.13.14
+          echo "PYTHON=$(uv python find 3.13.14)" >> "$GITHUB_ENV"
 
       - name: make ci
         run: make ci

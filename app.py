@@ -5,6 +5,7 @@ Flask web application entry point.
 
 import io
 import os
+import re
 import sys
 import math
 import logging
@@ -304,7 +305,13 @@ def _configure_logging() -> None:
 
 @app.route(HEALTH_PATH)
 def healthz():
-    return jsonify({'ok': True})
+    response = jsonify({'ok': True})
+    response.headers["X-Armitage-Service"] = "wavefront"
+    response.headers["Cache-Control"] = "no-store"
+    revision = os.getenv("ARMITAGE_RELEASE_SHA", "")
+    if re.fullmatch(r"[0-9a-f]{40}", revision):
+        response.headers["X-Armitage-Revision"] = revision
+    return response
 
 
 @app.route('/config')
