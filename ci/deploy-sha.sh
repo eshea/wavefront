@@ -27,9 +27,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=with-host-lock.sh
 . "$SCRIPT_DIR/with-host-lock.sh"
 
+# A local path must stay local. Do not pass release secrets, URL rewrites,
+# hooks, monitor commands, lazy fetches or user filters to staging.
+release_git() {
+  env -i PATH="$PATH" HOME="$HOME" LANG="${LANG:-C}" TMPDIR="${TMPDIR:-/tmp}" \
+    GIT_ALLOW_PROTOCOL="${GIT_ALLOW_PROTOCOL-file:https:ssh}" GIT_TERMINAL_PROMPT=0 \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 \
+    SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" \
+    GIT_SSH_COMMAND='ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes' \
+    git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c http.followRedirects=false \
+      -c submodule.recurse=false -c fetch.recurseSubmodules=false "$@"
+}
+
 require_clean_checkout() {
   local status entries makefile
-  status="$(git status --porcelain --untracked-files=all --ignore-submodules=none)" || return 1
+  status="$(release_git status --porcelain --untracked-files=all --ignore-submodules=none)" || return 1
   if [ -n "$status" ]; then
     echo "::error::Deploy requires a clean checkout" >&2
     return 1
@@ -37,7 +49,7 @@ require_clean_checkout() {
 
   # Git status can hide changes to paths marked assume-unchanged or skip-worktree.
   # The flags also cover sparse checkouts, which cannot provide the entire tree.
-  entries="$(git ls-files -v)" || return 1
+  entries="$(release_git ls-files -v)" || return 1
   if LC_ALL=C grep -q '^[a-zS] ' <<< "$entries"; then
     echo "::error::Deploy requires all tracked paths to be checked out and checked for changes" >&2
     return 1
@@ -51,7 +63,7 @@ require_clean_checkout() {
       if [ "$makefile" -ef Makefile ]; then
         continue
       fi
-      git ls-files --error-unmatch -- "$makefile" >/dev/null 2>&1 || {
+      release_git ls-files --error-unmatch -- "$makefile" >/dev/null 2>&1 || {
         echo "::error::Deploy cannot use untracked makefile $makefile" >&2
         return 1
       }
@@ -61,7 +73,7 @@ require_clean_checkout() {
 
 run_deploy() {
   local root app home releases verified release target=deploy source git_format
-  root="$(git -C "$REPO_DIR" rev-parse --show-toplevel)"
+  root="$(release_git -C "$REPO_DIR" rev-parse --show-toplevel)"
   cd "$root"
   require_clean_checkout || return 1
   app="${DEPLOY_APP:-${GITHUB_REPOSITORY:-${root##*/}}}"
@@ -89,15 +101,15 @@ run_deploy() {
   else
     mkdir -p "$releases"
     release="$(mktemp -d "$releases/$SHA.XXXXXXXX")"
-    git_format="$(git rev-parse --show-object-format)"
-    git init --quiet --template= --object-format="$git_format" "$release"
+    git_format="$(release_git rev-parse --show-object-format)"
+    release_git init --quiet --template= --object-format="$git_format" "$release"
     source="$root"
-    if ! GIT_NO_LAZY_FETCH=1 git cat-file -e "$SHA^{commit}" 2>/dev/null; then
+    if ! release_git cat-file -e "$SHA^{commit}" 2>/dev/null; then
       # CI must use the exact local object it just qualified. An operator
       # checkout can also be shallow. Never send a private revision to a
       # different repository, a redirect, or an arbitrary origin helper.
       [ "$mode" != ci ] || { echo "::error::Qualified commit missing locally" >&2; return 1; }
-      source="$(git remote get-url origin)"
+      source="$(release_git config --get remote.origin.url)"
       case "$source" in
         /*) [ -d "$source" ] || { echo "::error::Missing local release origin" >&2; return 1; } ;;
         *)
@@ -108,18 +120,22 @@ run_deploy() {
           ;;
       esac
     fi
-    git -C "$release" -c http.followRedirects=false -c core.hooksPath=/dev/null \
-      fetch --quiet --no-tags --depth=1 -- "$source" "$SHA"
-    git -C "$release" -c core.hooksPath=/dev/null checkout --quiet --detach "$SHA"
+    release_git -C "$release" fetch --quiet --no-tags --no-recurse-submodules --depth=1 -- "$source" "$SHA"
+    release_git -C "$release" checkout --quiet --detach "$SHA"
   fi
   cd "$release"
-  [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::Release commit mismatch" >&2; return 1; }
-  git ls-files --error-unmatch -- Makefile >/dev/null 2>&1 || {
+  [ "$(release_git rev-parse HEAD)" = "$SHA" ] || { echo "::error::Release commit mismatch" >&2; return 1; }
+  release_git ls-files --error-unmatch -- Makefile >/dev/null 2>&1 || {
     echo "::error::Requested commit has no tracked deployment Makefile" >&2
     return 1
   }
   require_clean_checkout || return 1
 
+  # Operator deployments and rollbacks can select an older sealed tree.
+  # Use the current controller before the candidate can run any Make target.
+  if [ "$mode" != ci ]; then
+    python3 -ISB "$SCRIPT_DIR/pm2_manifest.py" --check-daemon
+  fi
   "$SCRIPT_DIR/release-state.sh" attempt "$app" "$SHA"
   export ARMITAGE_DEFER_SAVE=1 PYTHONDONTWRITEBYTECODE=1
   make -f Makefile "$target"
@@ -130,9 +146,9 @@ run_deploy() {
     require_clean_checkout || return 1
     python3 -ISB "$SCRIPT_DIR/release_seal.py" seal "$app" "$SHA" "$release" "$home"
   fi
-  python3 -ISB ci/activate-pm2.py --save
-  make -f Makefile health
-  "$SCRIPT_DIR/release-state.sh" verified "$app" "$SHA" "$release"
+  # Always finalize with the current controller, including a rollback to
+  # an older sealed app. Its final probe and receipt can still veto promotion.
+  python3 -ISB "$SCRIPT_DIR/activate-pm2.py" --finalize
   echo "[deploy] verified $app @ $SHA"
 }
 

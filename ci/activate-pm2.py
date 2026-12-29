@@ -2,7 +2,8 @@
 """Switch or verify the exact processes declared by this staged release.
 
 Use under the host lock. Run --save only after health and app-specific
-probes. It checks the live set on both sides of the persisted PM2 dump.
+probes. The deployment controller uses --finalize to commit its last-good
+receipt inside the guarded restart update.
 """
 import argparse
 import json
@@ -120,7 +121,7 @@ def owned_directory(prior, cwd, env):
             and prior == parent / release / subdir)
 
 
-def replace(specs):
+def replace(specs, confirm):
     existing = managed(specs)
     # Detect a name collision before stopping any process, even the first.
     for name, row in existing.items():
@@ -130,8 +131,11 @@ def replace(specs):
         owned_directory(prior, cwd, env)
         require(Path(env["pm_exec_path"]) == prior / script.relative_to(cwd))
     for name in existing:
+        confirm()
         pm2("delete", name)
+    confirm()
     require(not managed(specs))
+    confirm()
     pm2("start", "ecosystem.config.cjs", "--only", ",".join(specs), "--update-env")
 
 
@@ -140,23 +144,48 @@ def main():
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--verify", action="store_true")
     action.add_argument("--save", action="store_true")
+    action.add_argument("--finalize", action="store_true")
     parser.add_argument("names", nargs="*")
     args = parser.parse_args()
     sha = os.environ.get("DEPLOY_SHA", "")
     require(re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha))
     specs = configuration(sha)
-    if args.names or not args.save:
+    if args.names or not (args.save or args.finalize):
         require(len(args.names) == len(specs) and set(args.names) == specs.keys())
-    if not (args.verify or args.save):
-        replace(specs)
+    helper = runpy.run_path(str(Path(__file__).with_name("pm2_manifest.py")))
+    confirm = helper["supervisor_guard"]()
+    if not (args.verify or args.save or args.finalize):
+        replace(specs, confirm)
+        confirm()
     check(specs, sha)
-    if args.save:
-        stage = runpy.run_path(str(Path(__file__).with_name("pm2_manifest.py")))["stage"]
-        with stage(specs, lambda env: pm2("save", overrides=env)) as path:
+    confirm()
+    if args.save or args.finalize:
+        deferred = os.environ.get("ARMITAGE_DEFER_SAVE") == "1"
+        if args.finalize:
+            require(deferred and not args.names and os.environ.get("DEPLOY_APP"))
+
+        def verify(path):
             check(specs, sha, dump=path)
-            if os.environ.get("ARMITAGE_DEFER_SAVE") == "1":
+            if deferred:
                 subprocess.run(["make", "-f", "Makefile", "health"], timeout=240, check=True)
+            confirm()
             check(specs, sha)
+            confirm()
+
+        def record():
+            writer = Path(__file__).with_name("release-state.sh")
+            # Keep the controller's original path when a volume has an
+            # alias (for example /tmp on macOS). Require the same directory.
+            directory = Path(os.environ.get("PWD", os.getcwd()))
+            require(directory.is_absolute() and directory.samefile(Path.cwd()))
+            app = os.environ["DEPLOY_APP"]
+            subprocess.run([writer, "verified", app, sha, directory], check=True)
+
+        # Check once against the private candidate, then again against the
+        # installed state. A late probe failure leaves the old restart pair.
+        with helper["stage"](specs, lambda env: pm2("save", overrides=env),
+                             verify=verify, commit=record if args.finalize else None) as path:
+            verify(path)
 
 
 if __name__ == "__main__":
